@@ -90,6 +90,11 @@ Build a B2B Sales leads app where users input Country, number of employees, Pers
 - [x] Response tracking (mark positive + green indicator)
 - [x] Settings (API key management)
 - [x] Dashboard (stats overview)
+- [x] CSV Import with template download (2026-03-03)
+- [x] Auto-send scheduler - APScheduler every 30 min (2026-03-03)
+- [x] Email open/click tracking via SendGrid webhooks (2026-03-03)
+- [x] Campaign tracking dialog with Opens/Clicks columns (2026-03-03)
+- [x] Webhook URL in Settings with setup instructions (2026-03-03)
 
 ## P1 - Next Actions
 - [ ] Email open/click tracking via SendGrid webhooks
