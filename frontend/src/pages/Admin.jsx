@@ -5,7 +5,7 @@ import { useAuth } from "@/context/AuthContext";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import {
   Users, Database, Mail, Target, Zap, Eye,
   Loader2, CheckCircle2, AlertCircle, Shield, ArrowLeft
@@ -192,6 +192,9 @@ export default function Admin() {
               <Eye className="w-4 h-4 text-blue-600" />
               {activityDialog?.full_name || activityDialog?.email}
             </DialogTitle>
+            <DialogDescription className="text-xs text-slate-500">
+              View this user's leads, sequences, and campaigns
+            </DialogDescription>
           </DialogHeader>
 
           <div className="flex-1 overflow-y-auto space-y-6">
