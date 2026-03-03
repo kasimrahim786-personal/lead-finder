@@ -332,6 +332,7 @@ function SavedLeadsTab({ refreshKey }) {
   const [loading, setLoading] = useState(true);
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [deleting, setDeleting] = useState(null);
+  const [importing, setImporting] = useState(false);
   const [search, setSearch] = useState("");
 
   useEffect(() => {
@@ -381,6 +382,36 @@ function SavedLeadsTab({ refreshKey }) {
     } catch { toast.error("Export failed"); }
   };
 
+  const downloadTemplate = async () => {
+    try {
+      const r = await axios.get(`${API}/leads/csv-template`, { responseType: "blob" });
+      const url = URL.createObjectURL(r.data);
+      const a = document.createElement("a"); a.href = url; a.download = "leads_template.csv"; a.click();
+      URL.revokeObjectURL(url);
+    } catch { toast.error("Failed to download template"); }
+  };
+
+  const triggerImport = () => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".csv";
+    input.onchange = async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      setImporting(true);
+      try {
+        const fd = new FormData();
+        fd.append("file", file);
+        const r = await axios.post(`${API}/leads/import/csv`, fd, { headers: { "Content-Type": "multipart/form-data" } });
+        toast.success(r.data.message);
+        loadLeads();
+      } catch (err) {
+        toast.error(err?.response?.data?.detail || "Import failed");
+      } finally { setImporting(false); }
+    };
+    input.click();
+  };
+
   return (
     <div className="flex flex-col h-full overflow-hidden">
       {/* Toolbar */}
@@ -407,6 +438,13 @@ function SavedLeadsTab({ refreshKey }) {
               <Trash2 className="w-3.5 h-3.5" /> Delete Selected
             </Button>
           )}
+          <Button variant="outline" size="sm" className="gap-1.5 text-xs text-slate-600 hover:bg-slate-100" onClick={downloadTemplate} data-testid="download-template-btn">
+            <Download className="w-3.5 h-3.5" /> Template
+          </Button>
+          <Button variant="outline" size="sm" className="gap-1.5 text-xs bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100" onClick={triggerImport} disabled={importing} data-testid="import-csv-btn">
+            {importing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+            {importing ? "Importing..." : "Import CSV"}
+          </Button>
           {filtered.length > 0 && (
             <>
               <Button variant="outline" size="sm" className="gap-1.5 text-xs" onClick={() => exportLeadsAsCSV(filtered)} data-testid="export-filtered-btn">

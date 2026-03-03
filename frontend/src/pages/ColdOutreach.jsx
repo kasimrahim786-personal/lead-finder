@@ -13,7 +13,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Separator } from "@/components/ui/separator";
 import {
   Plus, Trash2, Save, Zap, Send, Mail, Users,
-  CheckCircle2, Circle, TrendingUp, Loader2, Eye, AlertCircle, Clock
+  CheckCircle2, Circle, TrendingUp, Loader2, Eye, AlertCircle, Clock,
+  MailOpen, MousePointerClick
 } from "lucide-react";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -574,8 +575,14 @@ export default function ColdOutreach() {
                   <tr className="border-b border-slate-200 bg-slate-50">
                     <th className="text-left p-3 text-xs font-semibold text-slate-500">Lead</th>
                     <th className="text-left p-3 text-xs font-semibold text-slate-500">Email</th>
-                    <th className="text-center p-3 text-xs font-semibold text-slate-500">Emails Sent</th>
+                    <th className="text-center p-3 text-xs font-semibold text-slate-500">Steps</th>
                     <th className="text-center p-3 text-xs font-semibold text-slate-500">Last Sent</th>
+                    <th className="text-center p-3 text-xs font-semibold text-slate-500">
+                      <div className="flex items-center justify-center gap-1"><MailOpen className="w-3.5 h-3.5" /> Opens</div>
+                    </th>
+                    <th className="text-center p-3 text-xs font-semibold text-slate-500">
+                      <div className="flex items-center justify-center gap-1"><MousePointerClick className="w-3.5 h-3.5" /> Clicks</div>
+                    </th>
                     <th className="text-center p-3 text-xs font-semibold text-slate-500">Response</th>
                     <th className="p-3 text-xs font-semibold text-slate-500 text-center">Mark</th>
                   </tr>
@@ -600,6 +607,22 @@ export default function ColdOutreach() {
                         </td>
                         <td className="p-3 text-center text-xs text-slate-500">
                           {lastSent ? new Date(lastSent).toLocaleDateString() : <span className="text-slate-300">—</span>}
+                        </td>
+                        <td className="p-3 text-center">
+                          {lead.open_count > 0 ? (
+                            <div className="flex flex-col items-center">
+                              <span className="text-sm font-bold text-blue-600">{lead.open_count}</span>
+                              {lead.last_opened_at && <span className="text-xs text-slate-400">{new Date(lead.last_opened_at).toLocaleDateString()}</span>}
+                            </div>
+                          ) : <span className="text-xs text-slate-300">0</span>}
+                        </td>
+                        <td className="p-3 text-center">
+                          {lead.click_count > 0 ? (
+                            <div className="flex flex-col items-center">
+                              <span className="text-sm font-bold text-purple-600">{lead.click_count}</span>
+                              {lead.last_clicked_at && <span className="text-xs text-slate-400">{new Date(lead.last_clicked_at).toLocaleDateString()}</span>}
+                            </div>
+                          ) : <span className="text-xs text-slate-300">0</span>}
                         </td>
                         <td className="p-3 text-center">
                           {lead.is_positive_response ? (

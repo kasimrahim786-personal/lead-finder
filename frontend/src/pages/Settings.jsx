@@ -236,6 +236,66 @@ export default function Settings() {
           </div>
         </CardContent>
       </Card>
+
+      <Card className="border border-slate-200 mt-6">
+        <CardHeader className="pb-3">
+          <CardTitle className="text-sm">Auto-Send Scheduler</CardTitle>
+          <CardDescription className="text-xs">
+            Automatically sends follow-up emails when the delay period between sequence steps has elapsed. Runs every 30 minutes.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-green-500" />
+            <span className="text-sm text-slate-700">Scheduler active — checks every 30 minutes for pending follow-ups</span>
+          </div>
+          <p className="text-xs text-slate-500">
+            Once you manually send Step 1 of a campaign, all subsequent steps are sent automatically based on their delay settings.
+          </p>
+        </CardContent>
+      </Card>
+
+      <Card className="border border-slate-200 mt-6">
+        <CardHeader className="pb-3">
+          <CardTitle className="text-sm">SendGrid Webhook (Email Tracking)</CardTitle>
+          <CardDescription className="text-xs">
+            Configure this webhook URL in SendGrid to track email opens and clicks automatically.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="space-y-1.5">
+            <Label className="text-xs font-medium text-slate-600">Webhook URL</Label>
+            <div className="flex gap-2">
+              <Input
+                readOnly
+                value={`${process.env.REACT_APP_BACKEND_URL}/api/webhooks/sendgrid`}
+                className="font-mono text-xs bg-slate-50"
+                data-testid="webhook-url"
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                className="flex-shrink-0"
+                onClick={() => {
+                  navigator.clipboard.writeText(`${process.env.REACT_APP_BACKEND_URL}/api/webhooks/sendgrid`);
+                  toast.success("Webhook URL copied!");
+                }}
+              >
+                Copy
+              </Button>
+            </div>
+          </div>
+          <div className="text-xs text-slate-500 space-y-1">
+            <p className="font-medium text-slate-700">Setup instructions:</p>
+            <ol className="list-decimal pl-4 space-y-1">
+              <li>Go to <span className="font-mono">app.sendgrid.com/settings/mail_settings/event_notification</span></li>
+              <li>Enable Event Notification and paste the webhook URL above</li>
+              <li>Check: <strong>Opened</strong>, <strong>Clicked</strong>, <strong>Delivered</strong>, <strong>Bounced</strong></li>
+              <li>Save — tracking data will appear in Campaign Track view</li>
+            </ol>
+          </div>
+        </CardContent>
+      </Card>
     </div>
   );
 }

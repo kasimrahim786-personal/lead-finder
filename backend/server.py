@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, BackgroundTasks
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, BackgroundTasks, Request, UploadFile, File
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,13 +15,15 @@ import io
 import csv
 import uuid
 import json
-import re
+import asyncio
+import re as re_module
 import logging
 from pathlib import Path
 from dotenv import load_dotenv
 from emergentintegrations.llm.chat import LlmChat, UserMessage
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import sendgrid
-from sendgrid.helpers.mail import Mail
+from sendgrid.helpers.mail import Mail, CustomArg
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -40,6 +42,8 @@ api_router = APIRouter(prefix="/api")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+scheduler = AsyncIOScheduler()
 
 app.add_middleware(
     CORSMiddleware,
@@ -482,7 +486,7 @@ Return ONLY this JSON format, nothing else:
 Rules: Step 1 delay=0, subsequent steps delay=3-5 days. Keep emails 100-200 words. Professional, concise. No HTML."""
 
         response = await chat.send_message(UserMessage(text=prompt))
-        json_match = re.search(r'\{.*\}', response, re.DOTALL)
+        json_match = re_module.search(r'\{.*\}', response, re_module.DOTALL)
         if json_match:
             return json.loads(json_match.group())
         raise HTTPException(status_code=500, detail="Could not parse AI response")
@@ -537,6 +541,9 @@ async def create_campaign(req: CampaignRequest, current_user=Depends(get_current
             "lead_company": (lead_data or {}).get("company", ""),
             "current_step": 0, "sent_steps": [],
             "is_positive_response": False, "positive_marked_at": None,
+            "email_events": [], "open_count": 0, "click_count": 0,
+            "last_opened_at": None, "last_clicked_at": None,
+            "delivered": False, "delivery_failed": False,
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
 
@@ -607,6 +614,10 @@ async def send_campaign(campaign_id: str, current_user=Depends(get_current_user)
                 subject=step["subject"],
                 plain_text_content=step["body"]
             )
+            message.custom_arg = [
+                CustomArg(key='campaign_id', value=campaign_id),
+                CustomArg(key='lead_tracking_id', value=str(lead["_id"]))
+            ]
             resp = sg.send(message)
             if resp.status_code in [200, 202]:
                 await db.campaign_leads.update_one(
@@ -688,8 +699,265 @@ async def dashboard_stats(current_user=Depends(get_current_user)):
         "positive_responses": positive_responses,
     }
 
+# ========== SCHEDULED AUTO-SEND ==========
+async def _do_send_email(sg_key: str, sender_email: str, sender_name: str,
+                          to_email: str, subject: str, body: str,
+                          campaign_id: str, lead_tracking_id: str) -> bool:
+    """Helper: send a single email with tracking args."""
+    sg = sendgrid.SendGridAPIClient(api_key=sg_key)
+    message = Mail(
+        from_email=(sender_email, sender_name),
+        to_emails=to_email,
+        subject=subject,
+        plain_text_content=body
+    )
+    message.custom_arg = [
+        CustomArg(key='campaign_id', value=campaign_id),
+        CustomArg(key='lead_tracking_id', value=lead_tracking_id)
+    ]
+    resp = sg.send(message)
+    return resp.status_code in [200, 202]
+
+async def auto_send_scheduled_emails():
+    """APScheduler job: send follow-up emails when delay windows have elapsed."""
+    logger.info("Auto-send: checking campaigns...")
+    running_campaigns = await db.campaigns.find({"status": "running"}).to_list(500)
+
+    for campaign in running_campaigns:
+        try:
+            user_id = campaign["user_id"]
+            campaign_id = str(campaign["_id"])
+            settings = await db.user_settings.find_one({"user_id": user_id})
+            if not settings or not settings.get("sendgrid_api_key") or not settings.get("sendgrid_sender_email"):
+                continue
+
+            user = await db.users.find_one({"_id": ObjectId(user_id)})
+            seq = await db.sequences.find_one({"_id": ObjectId(campaign["sequence_id"])})
+            if not seq:
+                continue
+
+            steps = seq["steps"]
+            # Only leads that have started (step>0) but not finished all steps
+            pending_leads = await db.campaign_leads.find({
+                "campaign_id": campaign_id,
+                "current_step": {"$gt": 0, "$lt": len(steps)},
+                "delivery_failed": {"$ne": True},
+            }).to_list(500)
+
+            sent_count = 0
+            for lead in pending_leads:
+                current_step = lead.get("current_step", 0)
+                next_step = steps[current_step]
+                delay_days = next_step.get("delay_days", 3)
+                sent_steps = lead.get("sent_steps", [])
+                if not sent_steps:
+                    continue
+
+                last_sent_iso = sent_steps[-1].get("sent_at", "")
+                if not last_sent_iso:
+                    continue
+                last_sent_dt = datetime.fromisoformat(last_sent_iso.replace("Z", "+00:00"))
+                if datetime.now(timezone.utc) < last_sent_dt + timedelta(days=delay_days):
+                    continue  # Not time yet
+
+                lead_email = lead.get("lead_email", "")
+                if not lead_email:
+                    continue
+
+                try:
+                    ok = await asyncio.get_event_loop().run_in_executor(
+                        None, lambda: _do_send_email_sync(
+                            settings["sendgrid_api_key"],
+                            settings["sendgrid_sender_email"],
+                            (user or {}).get("full_name", ""),
+                            lead_email,
+                            next_step["subject"],
+                            next_step["body"],
+                            campaign_id,
+                            str(lead["_id"])
+                        )
+                    )
+                    if ok:
+                        await db.campaign_leads.update_one(
+                            {"_id": lead["_id"]},
+                            {
+                                "$set": {"current_step": current_step + 1},
+                                "$push": {"sent_steps": {
+                                    "step_number": current_step + 1,
+                                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                                    "status": "sent", "auto": True
+                                }}
+                            }
+                        )
+                        sent_count += 1
+                except Exception as e:
+                    logger.error(f"Auto-send error to {lead_email}: {e}")
+
+            if sent_count > 0:
+                logger.info(f"Auto-sent {sent_count} emails for campaign {campaign_id}")
+                await db.campaigns.update_one(
+                    {"_id": campaign["_id"]},
+                    {"$set": {"last_sent_at": datetime.now(timezone.utc).isoformat()}}
+                )
+        except Exception as e:
+            logger.error(f"Auto-send error for campaign {campaign.get('_id')}: {e}")
+
+def _do_send_email_sync(sg_key, sender_email, sender_name, to_email, subject, body, campaign_id, lead_tracking_id):
+    sg = sendgrid.SendGridAPIClient(api_key=sg_key)
+    message = Mail(
+        from_email=(sender_email, sender_name),
+        to_emails=to_email,
+        subject=subject,
+        plain_text_content=body
+    )
+    message.custom_arg = [
+        CustomArg(key='campaign_id', value=campaign_id),
+        CustomArg(key='lead_tracking_id', value=lead_tracking_id)
+    ]
+    resp = sg.send(message)
+    return resp.status_code in [200, 202]
+
+# ========== CSV IMPORT ==========
+@api_router.post("/leads/import/csv")
+async def import_leads_csv(file: UploadFile = File(...), current_user=Depends(get_current_user)):
+    user_id = str(current_user["_id"])
+    if not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="File must be a CSV")
+
+    FIELD_MAP = {
+        "first name": "first_name", "firstname": "first_name", "first_name": "first_name",
+        "last name": "last_name", "lastname": "last_name", "last_name": "last_name",
+        "name": "name", "full name": "name", "fullname": "name",
+        "email": "email", "email address": "email", "e-mail": "email",
+        "phone": "phone", "mobile": "phone", "phone number": "phone", "mobile number": "phone",
+        "linkedin": "linkedin_url", "linkedin url": "linkedin_url", "linkedin_url": "linkedin_url",
+        "title": "title", "job title": "title", "position": "title", "role": "title", "job_title": "title",
+        "company": "company", "organization": "company", "company name": "company",
+        "country": "country", "location": "country",
+        "industry": "industry", "sector": "industry",
+    }
+
+    try:
+        content = await file.read()
+        text = content.decode("utf-8-sig")
+        reader = csv.DictReader(io.StringIO(text))
+
+        docs = []
+        for row in reader:
+            lead: Dict = {}
+            for col, val in row.items():
+                field = FIELD_MAP.get(col.lower().strip())
+                if field and val:
+                    lead[field] = val.strip()
+
+            # Handle full name splitting
+            if "name" in lead and "first_name" not in lead:
+                parts = lead.pop("name", "").split(" ", 1)
+                lead["first_name"] = parts[0]
+                lead["last_name"] = parts[1] if len(parts) > 1 else ""
+
+            lead.setdefault("first_name", "")
+            lead.setdefault("last_name", "")
+            lead["user_id"] = user_id
+            lead["source"] = "csv_import"
+            lead["created_at"] = datetime.now(timezone.utc).isoformat()
+
+            if lead.get("first_name") or lead.get("email") or lead.get("company"):
+                docs.append(lead)
+
+        if docs:
+            await db.saved_leads.insert_many(docs)
+
+        return {"message": f"{len(docs)} leads imported successfully", "count": len(docs)}
+    except Exception as e:
+        logger.error(f"CSV import error: {e}")
+        raise HTTPException(status_code=400, detail=f"Import failed: {str(e)}")
+
+@api_router.get("/leads/csv-template")
+async def download_csv_template(current_user=Depends(get_current_user)):
+    """Download a CSV template with the correct column headers."""
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["First Name", "Last Name", "Email", "Phone", "LinkedIn URL", "Title", "Company", "Country", "Industry"])
+    writer.writerow(["John", "Doe", "john@example.com", "+1234567890", "https://linkedin.com/in/johndoe", "CEO", "Acme Corp", "United States", "IT / Technology"])
+    output.seek(0)
+    return StreamingResponse(
+        io.BytesIO(output.getvalue().encode()),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=leads_template.csv"}
+    )
+
+# ========== SENDGRID WEBHOOK ==========
+@api_router.post("/webhooks/sendgrid")
+async def sendgrid_webhook(request: Request):
+    """Receive SendGrid event webhooks for email tracking."""
+    try:
+        body = await request.body()
+        events = json.loads(body)
+        if not isinstance(events, list):
+            events = [events]
+
+        processed = 0
+        for event in events:
+            event_type = event.get("event", "")
+            campaign_id = event.get("campaign_id", "")
+            lead_tracking_id = event.get("lead_tracking_id", "")
+            timestamp = event.get("timestamp", 0)
+
+            if not campaign_id or not lead_tracking_id:
+                continue
+            if not ObjectId.is_valid(lead_tracking_id):
+                continue
+
+            event_doc = {
+                "type": event_type,
+                "timestamp": datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat() if timestamp else datetime.now(timezone.utc).isoformat(),
+                "url": event.get("url", ""),
+                "user_agent": event.get("useragent", ""),
+            }
+
+            update: Dict = {"$push": {"email_events": event_doc}}
+
+            if event_type == "open":
+                update["$inc"] = {"open_count": 1}
+                update.setdefault("$set", {})["last_opened_at"] = event_doc["timestamp"]
+            elif event_type == "click":
+                update.setdefault("$inc", {})["click_count"] = 1
+                update.setdefault("$set", {})["last_clicked_at"] = event_doc["timestamp"]
+            elif event_type == "delivered":
+                update.setdefault("$set", {})["delivered"] = True
+            elif event_type in ["bounce", "blocked", "spamreport", "unsubscribe"]:
+                update.setdefault("$set", {})["delivery_failed"] = True
+                update["$set"]["failure_reason"] = event_type
+
+            await db.campaign_leads.update_one(
+                {"_id": ObjectId(lead_tracking_id), "campaign_id": campaign_id},
+                update
+            )
+            processed += 1
+
+        return {"received": len(events), "processed": processed}
+    except Exception as e:
+        logger.error(f"Webhook error: {e}")
+        return {"error": str(e)}
+
+@api_router.get("/scheduler/status")
+async def scheduler_status(current_user=Depends(get_current_user)):
+    jobs = []
+    for job in scheduler.get_jobs():
+        next_run = job.next_run_time.isoformat() if job.next_run_time else None
+        jobs.append({"id": job.id, "name": job.name, "next_run": next_run})
+    return {"running": scheduler.running, "jobs": jobs}
+
 app.include_router(api_router)
+
+@app.on_event("startup")
+async def startup():
+    scheduler.add_job(auto_send_scheduled_emails, 'interval', minutes=30, id='auto_send', replace_existing=True)
+    scheduler.start()
+    logger.info("Auto-send scheduler started (runs every 30 minutes)")
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    scheduler.shutdown(wait=False)
     client.close()
