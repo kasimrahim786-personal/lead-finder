@@ -1,0 +1,65 @@
+{
+  "summary": "Full backend + frontend testing of B2B Sales Leads app. All 17 backend tests pass. All key UI flows working correctly including login, dashboard, lead search (both tabs), cold outreach (sequences + campaigns), settings, and logout.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {
+        "endpoint": "POST /api/sequences",
+        "issue": "Returns '_id' (MongoDB ObjectId) instead of normalized 'id' field. Frontend should use '_id' key to reference sequences.",
+        "priority": "LOW"
+      },
+      {
+        "endpoint": "GET /api/dashboard/stats",
+        "issue": "Returns 'total_leads', 'total_sequences', 'total_campaigns' instead of 'saved_leads', 'email_sequences', 'campaigns' - field naming inconsistency between backend and what frontend expects. Frontend appears to handle it correctly.",
+        "priority": "LOW"
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "LeadSearch - SavedLeadsTab table",
+        "issue": "HTML hydration errors in console: <span> cannot be child of <th>, <tr>, <tbody>, <td>. Span wrappers inside table elements causing invalid HTML structure. Does not break functionality but is a React/HTML violation.",
+        "selector": "table[data-testid='saved-leads-table']",
+        "priority": "MEDIUM"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {
+        "screen": "Settings - Status indicators",
+        "issues": ["Status cards show 'Not set' correctly. After saving a key, status updates as expected."]
+      }
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_b2b_sales.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "Fix HTML hydration error in LeadSearch SavedLeadsTab: <span> elements used as wrapper inside <tbody>, <tr>, <th>, <td> tags - replace with React fragments or valid HTML elements"
+  ],
+  "critical_code_review_comments": [
+    "MongoDB _id not normalized to 'id' in sequence responses - frontend using _id key which works but is inconsistent with REST conventions",
+    "HTML table structure violation in LeadSearch.jsx - span wrappers inside table elements (lines 82-88, 436, 27, 69) - should use React.Fragment instead"
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_b2b_sales.py"
+  ],
+  "success_rate": {
+    "backend": "100% (17/17 tests passing)",
+    "frontend": "95% (all flows working, minor HTML structure issue in table)"
+  },
+  "test_credentials": "test@test.com / test123",
+  "seed_data_creation": "TEST_Sequence created and deleted during backend testing. TEST_John Doe lead exists in DB from previous testing.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "All core features fully tested and working. Key findings: (1) backend returns _id not id for sequences, (2) HTML hydration errors in LeadSearch table due to span inside table elements. All API endpoints verified correct: Settings uses PUT not POST, export uses /api/leads/export/csv, lead search uses /api/leads/search/apollo or /api/leads/search/hunter. AI generation via Gemini works correctly.",
+  "rca_of_issues": {
+    "html_hydration_error": {
+      "description": "In LeadSearch.jsx, the SavedLeadsTab component maps over leads and renders LeadRow components inside <tbody>. The wrapping mechanism (likely a dynamic rendering helper) injects <span> elements as array wrappers between <tbody> and <tr>, and between <thead> and <th>/<tr>. This violates HTML spec as only <tr> is valid child of <tbody>.",
+      "reproduction": "Navigate to Lead Search > Saved Leads tab. Open browser console to see hydration warnings.",
+      "mitigation": "Replace dynamic span wrappers with React.Fragment in the table row mapping. Ensure map() returns <tr> directly without span wrapper."
+    }
+  }
+}
