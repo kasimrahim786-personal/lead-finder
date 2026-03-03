@@ -14,7 +14,7 @@ export function AuthProvider({ children }) {
       axios.defaults.headers.common["Authorization"] = `Bearer ${token}`;
       axios.get(`${API}/auth/me`)
         .then(res => setUser(res.data))
-        .catch(() => { setToken(null); localStorage.removeItem("token"); })
+        .catch(() => { setToken(null); localStorage.removeItem("token"); setUser(null); })
         .finally(() => setLoading(false));
     } else {
       setLoading(false);

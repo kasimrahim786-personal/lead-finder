@@ -7,6 +7,7 @@ import Dashboard from "@/pages/Dashboard";
 import LeadSearch from "@/pages/LeadSearch";
 import ColdOutreach from "@/pages/ColdOutreach";
 import Settings from "@/pages/Settings";
+import Admin from "@/pages/Admin";
 import "@/App.css";
 
 function ProtectedRoute({ children }) {
@@ -35,6 +36,7 @@ function AppRoutes() {
         <Route path="leads" element={<LeadSearch />} />
         <Route path="outreach" element={<ColdOutreach />} />
         <Route path="settings" element={<Settings />} />
+        <Route path="admin" element={<Admin />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

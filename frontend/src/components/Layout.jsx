@@ -1,9 +1,9 @@
 import { Outlet, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
-import { LayoutDashboard, Search, Mail, Settings, LogOut, Target } from "lucide-react";
+import { LayoutDashboard, Search, Mail, Settings, LogOut, Target, Shield } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
-const navItems = [
+const baseNavItems = [
   { path: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
   { path: "/leads", label: "Lead Search", icon: Search },
   { path: "/outreach", label: "Cold Outreach", icon: Mail },
@@ -18,6 +18,10 @@ export default function Layout() {
     logout();
     navigate("/auth");
   };
+
+  const navItems = user?.role === "admin"
+    ? [...baseNavItems, { path: "/admin", label: "Admin", icon: Shield }]
+    : baseNavItems;
 
   return (
     <div className="flex">

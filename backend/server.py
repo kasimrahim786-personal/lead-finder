@@ -63,6 +63,8 @@ def validate_object_id(v: Any) -> str:
 
 PyObjectId = Annotated[str, BeforeValidator(validate_object_id)]
 
+ADMIN_EMAIL = "kasimrahim@gmail.com"
+
 # --- Auth helpers ---
 security = HTTPBearer()
 
@@ -86,6 +88,11 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
     return user
+
+async def require_admin(current_user=Depends(get_current_user)):
+    if current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return current_user
 
 # --- Request Models ---
 class RegisterRequest(BaseModel):
@@ -183,16 +190,18 @@ async def register(req: RegisterRequest):
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
     hashed = bcrypt.hashpw(req.password.encode(), bcrypt.gensalt())
+    role = "admin" if req.email.lower() == ADMIN_EMAIL else "user"
     user = {
         "email": req.email,
         "full_name": req.full_name,
         "password_hash": hashed.decode(),
+        "role": role,
         "created_at": datetime.now(timezone.utc).isoformat()
     }
     result = await db.users.insert_one(user)
     user_id = str(result.inserted_id)
     token = create_token(user_id, req.email)
-    return {"token": token, "user": {"id": user_id, "email": req.email, "full_name": req.full_name}}
+    return {"token": token, "user": {"id": user_id, "email": req.email, "full_name": req.full_name, "role": role}}
 
 @api_router.post("/auth/login")
 async def login(req: LoginRequest):
@@ -200,12 +209,17 @@ async def login(req: LoginRequest):
     if not user or not bcrypt.checkpw(req.password.encode(), user["password_hash"].encode()):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     user_id = str(user["_id"])
+    role = user.get("role", "user")
+    # Auto-promote admin email if role wasn't set
+    if req.email.lower() == ADMIN_EMAIL and role != "admin":
+        await db.users.update_one({"_id": user["_id"]}, {"$set": {"role": "admin"}})
+        role = "admin"
     token = create_token(user_id, req.email)
-    return {"token": token, "user": {"id": user_id, "email": req.email, "full_name": user.get("full_name", "")}}
+    return {"token": token, "user": {"id": user_id, "email": req.email, "full_name": user.get("full_name", ""), "role": role}}
 
 @api_router.get("/auth/me")
 async def get_me(current_user=Depends(get_current_user)):
-    return {"id": str(current_user["_id"]), "email": current_user["email"], "full_name": current_user.get("full_name", "")}
+    return {"id": str(current_user["_id"]), "email": current_user["email"], "full_name": current_user.get("full_name", ""), "role": current_user.get("role", "user")}
 
 # ========== SETTINGS ==========
 @api_router.get("/settings")
@@ -501,13 +515,29 @@ Rules: Step 1 delay=0, subsequent steps delay=3-5 days. Keep emails 100-200 word
 async def get_campaigns(current_user=Depends(get_current_user)):
     user_id = str(current_user["_id"])
     campaigns = await db.campaigns.find({"user_id": user_id}).sort("created_at", -1).to_list(100)
+    campaign_ids = [str(c["_id"]) for c in campaigns]
+    stats_map: Dict = {}
+    if campaign_ids:
+        pipeline = [
+            {"$match": {"campaign_id": {"$in": campaign_ids}}},
+            {"$group": {
+                "_id": "$campaign_id",
+                "leads_count": {"$sum": 1},
+                "positive_count": {"$sum": {"$cond": ["$is_positive_response", 1, 0]}},
+                "sent_count": {"$sum": {"$cond": [{"$gt": ["$current_step", 0]}, 1, 0]}}
+            }}
+        ]
+        stats = await db.campaign_leads.aggregate(pipeline).to_list(None)
+        stats_map = {s["_id"]: s for s in stats}
+
     result = []
     for c in campaigns:
         c_id = str(c["_id"])
-        leads_count = await db.campaign_leads.count_documents({"campaign_id": c_id})
-        positive_count = await db.campaign_leads.count_documents({"campaign_id": c_id, "is_positive_response": True})
-        sent_count = await db.campaign_leads.count_documents({"campaign_id": c_id, "current_step": {"$gt": 0}})
-        result.append({**c, "_id": c_id, "leads_count": leads_count, "positive_count": positive_count, "sent_count": sent_count})
+        s = stats_map.get(c_id, {})
+        result.append({**c, "_id": c_id,
+            "leads_count": s.get("leads_count", 0),
+            "positive_count": s.get("positive_count", 0),
+            "sent_count": s.get("sent_count", 0)})
     return result
 
 @api_router.post("/campaigns")
@@ -527,18 +557,21 @@ async def create_campaign(req: CampaignRequest, current_user=Depends(get_current
     result = await db.campaigns.insert_one(campaign)
     campaign_id = str(result.inserted_id)
 
+    # Batch fetch all leads at once (fixes N+1 query)
+    valid_oids = [ObjectId(lid) for lid in req.lead_ids if ObjectId.is_valid(lid)]
+    leads_cursor = db.saved_leads.find({"_id": {"$in": valid_oids}, "user_id": user_id})
+    leads_by_id = {str(l["_id"]): l async for l in leads_cursor}
+
     lead_docs = []
     for lid in req.lead_ids:
-        lead_data = None
-        if ObjectId.is_valid(lid):
-            lead_data = await db.saved_leads.find_one({"_id": ObjectId(lid), "user_id": user_id})
+        lead_data = leads_by_id.get(lid, {})
         lead_docs.append({
             "campaign_id": campaign_id,
             "lead_id": lid,
-            "lead_email": (lead_data or {}).get("email", ""),
-            "lead_name": f"{(lead_data or {}).get('first_name','')} {(lead_data or {}).get('last_name','')}".strip(),
-            "lead_title": (lead_data or {}).get("title", ""),
-            "lead_company": (lead_data or {}).get("company", ""),
+            "lead_email": lead_data.get("email", ""),
+            "lead_name": f"{lead_data.get('first_name','')} {lead_data.get('last_name','')}".strip(),
+            "lead_title": lead_data.get("title", ""),
+            "lead_company": lead_data.get("company", ""),
             "current_step": 0, "sent_steps": [],
             "is_positive_response": False, "positive_marked_at": None,
             "email_events": [], "open_count": 0, "click_count": 0,
@@ -722,17 +755,28 @@ async def auto_send_scheduled_emails():
     """APScheduler job: send follow-up emails when delay windows have elapsed."""
     logger.info("Auto-send: checking campaigns...")
     running_campaigns = await db.campaigns.find({"status": "running"}).to_list(500)
+    if not running_campaigns:
+        return
+
+    # Batch fetch all needed users, settings, and sequences (fixes N+1)
+    user_ids = list({c["user_id"] for c in running_campaigns})
+    seq_ids = list({ObjectId(c["sequence_id"]) for c in running_campaigns if ObjectId.is_valid(c.get("sequence_id", ""))})
+    user_oids = [ObjectId(uid) for uid in user_ids if ObjectId.is_valid(uid)]
+
+    all_settings = {s["user_id"]: s async for s in db.user_settings.find({"user_id": {"$in": user_ids}})}
+    all_users = {str(u["_id"]): u async for u in db.users.find({"_id": {"$in": user_oids}})}
+    all_seqs = {str(s["_id"]): s async for s in db.sequences.find({"_id": {"$in": seq_ids}})}
 
     for campaign in running_campaigns:
         try:
             user_id = campaign["user_id"]
             campaign_id = str(campaign["_id"])
-            settings = await db.user_settings.find_one({"user_id": user_id})
+            settings = all_settings.get(user_id)
             if not settings or not settings.get("sendgrid_api_key") or not settings.get("sendgrid_sender_email"):
                 continue
 
-            user = await db.users.find_one({"_id": ObjectId(user_id)})
-            seq = await db.sequences.find_one({"_id": ObjectId(campaign["sequence_id"])})
+            user = all_users.get(user_id)
+            seq = all_seqs.get(campaign.get("sequence_id", ""))
             if not seq:
                 continue
 
@@ -948,6 +992,107 @@ async def scheduler_status(current_user=Depends(get_current_user)):
         next_run = job.next_run_time.isoformat() if job.next_run_time else None
         jobs.append({"id": job.id, "name": job.name, "next_run": next_run})
     return {"running": scheduler.running, "jobs": jobs}
+
+# ========== ADMIN ==========
+@api_router.get("/admin/users")
+async def admin_get_users(admin=Depends(require_admin)):
+    users = await db.users.find({}, {"password_hash": 0}).to_list(500)
+    user_ids = [str(u["_id"]) for u in users]
+
+    # Batch: count leads, sequences, campaigns per user
+    lead_pipeline = [{"$match": {"user_id": {"$in": user_ids}}}, {"$group": {"_id": "$user_id", "count": {"$sum": 1}}}]
+    seq_pipeline = [{"$match": {"user_id": {"$in": user_ids}}}, {"$group": {"_id": "$user_id", "count": {"$sum": 1}}}]
+    camp_pipeline = [{"$match": {"user_id": {"$in": user_ids}}}, {"$group": {"_id": "$user_id", "count": {"$sum": 1}}}]
+
+    lead_counts = {r["_id"]: r["count"] async for r in db.saved_leads.aggregate(lead_pipeline)}
+    seq_counts = {r["_id"]: r["count"] async for r in db.sequences.aggregate(seq_pipeline)}
+    camp_counts = {r["_id"]: r["count"] async for r in db.campaigns.aggregate(camp_pipeline)}
+
+    # Check which users have API keys configured
+    settings_list = await db.user_settings.find({"user_id": {"$in": user_ids}}).to_list(500)
+    settings_map = {s["user_id"]: s for s in settings_list}
+
+    result = []
+    for u in users:
+        uid = str(u["_id"])
+        s = settings_map.get(uid, {})
+        result.append({
+            "id": uid,
+            "email": u.get("email", ""),
+            "full_name": u.get("full_name", ""),
+            "role": u.get("role", "user"),
+            "created_at": u.get("created_at", ""),
+            "leads_count": lead_counts.get(uid, 0),
+            "sequences_count": seq_counts.get(uid, 0),
+            "campaigns_count": camp_counts.get(uid, 0),
+            "has_apollo": bool(s.get("apollo_api_key")),
+            "has_hunter": bool(s.get("hunter_api_key")),
+            "has_sendgrid": bool(s.get("sendgrid_api_key")),
+        })
+    return result
+
+@api_router.get("/admin/users/{user_id}/activity")
+async def admin_user_activity(user_id: str, admin=Depends(require_admin)):
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Invalid user ID")
+    user = await db.users.find_one({"_id": ObjectId(user_id)}, {"password_hash": 0})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    leads = await db.saved_leads.find({"user_id": user_id}).sort("created_at", -1).to_list(50)
+    sequences = await db.sequences.find({"user_id": user_id}).sort("created_at", -1).to_list(50)
+    campaigns = await db.campaigns.find({"user_id": user_id}).sort("created_at", -1).to_list(50)
+
+    # Get campaign stats in batch
+    campaign_ids = [str(c["_id"]) for c in campaigns]
+    stats_map = {}
+    if campaign_ids:
+        pipeline = [
+            {"$match": {"campaign_id": {"$in": campaign_ids}}},
+            {"$group": {
+                "_id": "$campaign_id",
+                "leads_count": {"$sum": 1},
+                "sent_count": {"$sum": {"$cond": [{"$gt": ["$current_step", 0]}, 1, 0]}},
+                "positive_count": {"$sum": {"$cond": ["$is_positive_response", 1, 0]}},
+                "total_emails": {"$sum": {"$size": {"$ifNull": ["$sent_steps", []]}}}
+            }}
+        ]
+        stats = await db.campaign_leads.aggregate(pipeline).to_list(None)
+        stats_map = {s["_id"]: s for s in stats}
+
+    return {
+        "user": {"id": str(user["_id"]), "email": user["email"], "full_name": user.get("full_name", ""), "role": user.get("role", "user"), "created_at": user.get("created_at", "")},
+        "recent_leads": [{"id": str(l["_id"]), "name": f"{l.get('first_name','')} {l.get('last_name','')}".strip(), "email": l.get("email", ""), "company": l.get("company", ""), "source": l.get("source", ""), "created_at": l.get("created_at", "")} for l in leads[:20]],
+        "sequences": [{"id": str(s["_id"]), "name": s["name"], "steps_count": len(s.get("steps", [])), "created_at": s.get("created_at", "")} for s in sequences],
+        "campaigns": [{
+            "id": str(c["_id"]), "name": c["name"], "status": c.get("status", "draft"),
+            "sequence_name": c.get("sequence_name", ""), "created_at": c.get("created_at", ""),
+            "leads_count": stats_map.get(str(c["_id"]), {}).get("leads_count", 0),
+            "sent_count": stats_map.get(str(c["_id"]), {}).get("sent_count", 0),
+            "positive_count": stats_map.get(str(c["_id"]), {}).get("positive_count", 0),
+            "total_emails": stats_map.get(str(c["_id"]), {}).get("total_emails", 0),
+        } for c in campaigns],
+    }
+
+@api_router.get("/admin/stats")
+async def admin_stats(admin=Depends(require_admin)):
+    total_users = await db.users.count_documents({})
+    total_leads = await db.saved_leads.count_documents({})
+    total_campaigns = await db.campaigns.count_documents({})
+    total_sequences = await db.sequences.count_documents({})
+
+    # Aggregate email sends
+    email_pipeline = [{"$group": {"_id": None, "total": {"$sum": {"$size": {"$ifNull": ["$sent_steps", []]}}}}}]
+    email_agg = await db.campaign_leads.aggregate(email_pipeline).to_list(1)
+    total_emails_sent = email_agg[0]["total"] if email_agg else 0
+
+    return {
+        "total_users": total_users,
+        "total_leads": total_leads,
+        "total_campaigns": total_campaigns,
+        "total_sequences": total_sequences,
+        "total_emails_sent": total_emails_sent,
+    }
 
 app.include_router(api_router)
 
