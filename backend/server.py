@@ -935,8 +935,15 @@ async def download_csv_template(current_user=Depends(get_current_user)):
 
 # ========== XLSX IMPORT ==========
 @api_router.post("/leads/import/xlsx")
-async def import_leads_xlsx(file: UploadFile = File(...), current_user=Depends(get_current_user)):
-    """Import leads from an XLSX file. Expected columns: Name (or First Name/Last Name), Email, Phone (optional), Country Code (optional)."""
+async def import_leads_xlsx(
+    file: UploadFile = File(...), 
+    sequence_id: Optional[str] = None,
+    campaign_name: Optional[str] = None,
+    current_user=Depends(get_current_user)
+):
+    """Import leads from an XLSX file and optionally create a campaign immediately.
+    Expected columns: Name (or First Name/Last Name), Email, Phone (optional), Country Code (optional).
+    If sequence_id is provided, a campaign will be created with the imported leads."""
     user_id = str(current_user["_id"])
     if not file.filename.lower().endswith((".xlsx", ".xls")):
         raise HTTPException(status_code=400, detail="File must be an Excel file (.xlsx or .xls)")
@@ -1002,9 +1009,78 @@ async def import_leads_xlsx(file: UploadFile = File(...), current_user=Depends(g
                 docs.append(lead)
 
         if docs:
-            await db.saved_leads.insert_many(docs)
+            result = await db.saved_leads.insert_many(docs)
+            inserted_ids = [str(id) for id in result.inserted_ids]
+        else:
+            inserted_ids = []
 
-        return {"message": f"{len(docs)} leads imported successfully from Excel", "count": len(docs)}
+        response = {"message": f"{len(docs)} leads imported successfully from Excel", "count": len(docs), "lead_ids": inserted_ids}
+
+        # If sequence_id provided, create a quick campaign
+        if sequence_id and inserted_ids:
+            if not ObjectId.is_valid(sequence_id):
+                response["campaign_error"] = "Invalid sequence ID"
+            else:
+                seq = await db.sequences.find_one({"_id": ObjectId(sequence_id), "user_id": user_id})
+                if not seq:
+                    response["campaign_error"] = "Sequence not found"
+                else:
+                    # Filter leads with email only
+                    leads_with_email = [doc for doc in docs if doc.get("email")]
+                    if not leads_with_email:
+                        response["campaign_error"] = "No leads with email addresses found"
+                    else:
+                        # Create campaign
+                        auto_name = campaign_name or f"Quick Campaign - {seq['name']} - {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}"
+                        campaign = {
+                            "user_id": user_id,
+                            "name": auto_name,
+                            "sequence_id": sequence_id,
+                            "sequence_name": seq["name"],
+                            "status": "draft",
+                            "created_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                        camp_result = await db.campaigns.insert_one(campaign)
+                        campaign_id = str(camp_result.inserted_id)
+
+                        # Get the inserted leads that have emails
+                        lead_docs = []
+                        for i, doc in enumerate(docs):
+                            if doc.get("email") and i < len(inserted_ids):
+                                lead_docs.append({
+                                    "campaign_id": campaign_id,
+                                    "lead_id": inserted_ids[i],
+                                    "lead_email": doc.get("email", ""),
+                                    "lead_name": f"{doc.get('first_name', '')} {doc.get('last_name', '')}".strip(),
+                                    "lead_title": doc.get("title", ""),
+                                    "lead_company": doc.get("company", ""),
+                                    "current_step": 0,
+                                    "sent_steps": [],
+                                    "is_positive_response": False,
+                                    "positive_marked_at": None,
+                                    "email_events": [],
+                                    "open_count": 0,
+                                    "click_count": 0,
+                                    "last_opened_at": None,
+                                    "last_clicked_at": None,
+                                    "delivered": False,
+                                    "delivery_failed": False,
+                                    "created_at": datetime.now(timezone.utc).isoformat(),
+                                })
+
+                        if lead_docs:
+                            await db.campaign_leads.insert_many(lead_docs)
+
+                        response["campaign"] = {
+                            "id": campaign_id,
+                            "name": auto_name,
+                            "leads_count": len(lead_docs),
+                            "sequence_name": seq["name"],
+                            "status": "draft"
+                        }
+                        response["message"] = f"{len(docs)} leads imported and campaign '{auto_name}' created with {len(lead_docs)} leads"
+
+        return response
     except Exception as e:
         logger.error(f"XLSX import error: {e}")
         raise HTTPException(status_code=400, detail=f"Import failed: {str(e)}")
